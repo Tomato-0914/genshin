@@ -23,6 +23,36 @@ const MANUAL_DICT = {
 
 const WEEKLY_LIST = [];
 
+// 背包数据缓存：同一 UID 5 分钟内切换分类直接用缓存
+const PACK_CACHE_TTL = 5 * 60 * 1000;
+const packCache = new Map();
+
+// 原神不带分类的 #材料背包 只出概览：「其他」分类加上这两样稀有养成材料
+const OVERVIEW_TALENT = ["智识之冕", "命运的足迹"];
+
+// 原神分类切换按钮（QQBot 显示，OneBot 等适配器会自动忽略按钮）
+const packButtons = () =>
+  segment.button(
+    [
+      { text: "概览", callback: "#材料背包" },
+      { text: "天赋", callback: "#天赋材料背包" },
+      { text: "角色突破", callback: "#角色突破材料背包" },
+      { text: "Boss", callback: "#boss材料背包" },
+    ],
+    [
+      { text: "周本", callback: "#周本材料背包" },
+      { text: "武器", callback: "#武器材料背包" },
+      { text: "培养", callback: "#培养材料背包" },
+      { text: "特产", callback: "#特产材料背包" },
+    ],
+    [
+      { text: "矿物", callback: "#矿物材料背包" },
+      { text: "木材", callback: "#木材材料背包" },
+      { text: "道具", callback: "#道具材料背包" },
+      { text: "全部", callback: "#全部材料背包" },
+    ],
+  );
+
 export class materialPack extends plugin {
   constructor() {
     super({
@@ -81,9 +111,12 @@ export class materialPack extends plugin {
       }
     }
 
-    let isAll = msg.includes("全部") || (!target && !isDevelop);
+    let isGs = !this.e.isSr && !this.e.isZzz;
+    // 原神不带分类时只出概览，其余分类靠按钮切换；星铁、绝区零种类少，仍出全部
+    let isOverview = isGs && !msg.includes("全部") && !target && !isDevelop;
+    let isAll = !isOverview && (msg.includes("全部") || (!target && !isDevelop));
 
-    let data = await this.getMaterialsData(target, isAll, isDevelop);
+    let data = await this.getMaterialsData(target, isAll, isDevelop, isOverview);
     if (!data) return;
 
     let img = await puppeteer.screenshot("materialPack", {
@@ -98,10 +131,10 @@ export class materialPack extends plugin {
         waitUntil: ["load", "networkidle2"],
       },
     });
-    if (img) await this.reply(img);
+    if (img) await this.reply(isGs ? [img, packButtons()] : img);
   }
 
-  async getMaterialsData(target, isAll, isDevelop) {
+  async getMaterialsData(target, isAll, isDevelop, isOverview = false) {
     let uid = await MysInfo.getUid(this.e);
     if (!uid) return false;
 
@@ -109,6 +142,75 @@ export class materialPack extends plugin {
     if (!binding.ck) return (this.e.reply(MysInfo.tips), false);
     let ck = binding.ck;
 
+    // 背包数据缓存 5 分钟：按钮切换分类时不重复请求米游社
+    let cacheKey = `${this.e.isZzz ? "zzz" : this.e.isSr ? "sr" : "gs"}:${uid}`;
+    let cached = packCache.get(cacheKey);
+    if (!cached || cached.expire <= Date.now()) {
+      let pack = await this.fetchPack(uid, ck);
+      if (!pack) return false;
+      for (let [k, v] of packCache) if (v.expire <= Date.now()) packCache.delete(k);
+      cached = {
+        ...pack,
+        weeklyBossMap: this.weeklyBossMap,
+        weeklyBossIconMap: this.weeklyBossIconMap,
+        expire: Date.now() + PACK_CACHE_TTL,
+      };
+      packCache.set(cacheKey, cached);
+    }
+    let { raw, role } = cached;
+    this.weeklyBossMap = cached.weeklyBossMap;
+    this.weeklyBossIconMap = cached.weeklyBossIconMap;
+
+    let materials = {};
+    if (isAll) {
+      // 复制一份再删：raw 在缓存里，直接改会影响后续查询
+      materials = { ...raw };
+      if (!SHOW_COMPUTE_IN_ALL) {
+        delete materials["weapon"];
+        // delete materials['boss'] //用户相关：你要是大世界boss都能爆那就把这行注释去掉
+        delete materials["monster"];
+        delete materials["normal"];
+      }
+    } else if (isDevelop) {
+      materials["monster"] = raw["monster"] || [];
+      materials["normal"] = raw["normal"] || [];
+    } else if (isOverview) {
+      materials["other"] = raw["other"] || [];
+      let talent = (raw["talent"] || []).filter((v) =>
+        OVERVIEW_TALENT.includes(v.name),
+      );
+      if (talent.length) materials["talent"] = talent;
+    } else if (target) {
+      materials[target] = raw[target] || [];
+    }
+
+    if (target === "weekly" || (!target && !isOverview)) {
+      materials["weekly"] = raw["weekly"] || [];
+    }
+
+    // 🚨 探针：查看万一被拦截时最终喂给 HTML 的大类有哪些
+    console.log(`[米游背包] 探针：最终渲染大类包含 ->`, Object.keys(materials));
+
+    return {
+      _res_path: `${path.resolve("./plugins/genshin/resources")}/`,
+      _miao_path: `${path.resolve("./plugins/miao-plugin/resources")}/`,
+      defaultLayout: path.join(
+        path.resolve("./plugins/miao-plugin/resources"),
+        "common/layout/default.html",
+      ),
+      sys: {
+        copyright: `Created By ${Version.name}<span class="version">${Version.yunzai}</span> & genshin · HoyoMaterialPack`,
+      },
+      uid,
+      role,
+      materials,
+      isSr: this.e.isSr,
+      isZzz: this.e.isZzz,
+    };
+  }
+
+  /** 请求米游社背包与角色信息，失败时已回复提示并返回 false */
+  async fetchPack(uid, ck) {
     await this.e.reply(
       `正在获取UID：${uid} 背包数据，请稍等...`,
     );
@@ -164,46 +266,7 @@ export class materialPack extends plugin {
         ),
         false
       );
-
-    let materials = {};
-    if (isAll) {
-      materials = raw;
-      if (!SHOW_COMPUTE_IN_ALL) {
-        delete materials["weapon"];
-        // delete materials['boss'] //用户相关：你要是大世界boss都能爆那就把这行注释去掉
-        delete materials["monster"];
-        delete materials["normal"];
-      }
-    } else if (isDevelop) {
-      materials["monster"] = raw["monster"] || [];
-      materials["normal"] = raw["normal"] || [];
-    } else if (target) {
-      materials[target] = raw[target] || [];
-    }
-
-    if (target === "weekly" || !target) {
-      materials["weekly"] = raw["weekly"] || [];
-    }
-
-    // 🚨 探针：查看万一被拦截时最终喂给 HTML 的大类有哪些
-    console.log(`[米游背包] 探针：最终渲染大类包含 ->`, Object.keys(materials));
-
-    return {
-      _res_path: `${path.resolve("./plugins/genshin/resources")}/`,
-      _miao_path: `${path.resolve("./plugins/miao-plugin/resources")}/`,
-      defaultLayout: path.join(
-        path.resolve("./plugins/miao-plugin/resources"),
-        "common/layout/default.html",
-      ),
-      sys: {
-        copyright: `Created By ${Version.name}<span class="version">${Version.yunzai}</span> & genshin · HoyoMaterialPack`,
-      },
-      uid,
-      role,
-      materials,
-      isSr: this.e.isSr,
-      isZzz: this.e.isZzz,
-    };
+    return { raw, role };
   }
 
   // ==================== 原神专属核心逻辑 ====================
@@ -587,7 +650,7 @@ export class materialPack extends plugin {
       tplFile: `./plugins/genshin/resources/html/materialPack/materialWeeklyPack.html`,
       pluResPath: `${this._path}/plugins/genshin/resources/`,
     });
-    if (img) await this.reply(img);
+    if (img) await this.reply(this.e.isSr || this.e.isZzz ? img : [img, packButtons()]);
   }
   // ==================== 绝区零专属核心逻辑 ====================
   async fetchZzzRawMaterials(uid, ck, region) {
