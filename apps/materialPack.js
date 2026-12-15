@@ -145,7 +145,8 @@ export class materialPack extends plugin {
     // 背包数据缓存 5 分钟：按钮切换分类时不重复请求米游社
     let cacheKey = `${this.e.isZzz ? "zzz" : this.e.isSr ? "sr" : "gs"}:${uid}`;
     let cached = packCache.get(cacheKey);
-    if (!cached || cached.expire <= Date.now()) {
+    // 【临时排查】#全部材料背包 不走缓存，确保每次都打印计算器返回，确认后删除
+    if (!cached || cached.expire <= Date.now() || isAll) {
       let pack = await this.fetchPack(uid, ck);
       if (!pack) return false;
       for (let [k, v] of packCache) if (v.expire <= Date.now()) packCache.delete(k);
@@ -479,6 +480,18 @@ export class materialPack extends plugin {
               (dataObj?.overall_consume || [])
                 .map((v) => `${v.name}:${v.num}/${v.lack_num}/${avail.get(v.id) ?? "-"}`)
                 .join(" "),
+          );
+          // 截图里有游戏内数量的 4 个系列，直接发到聊天里方便核对
+          const DEBUG_NAMES = ["嵌合种", "并生嵌合胞", "源生嵌合体", "毁损机轴", "加固机轴", "精制机轴",
+            "啮合齿轮", "机关正齿轮", "奇械机芯齿轮", "幻造萤屑", "幻造裂晶", "幻造晶鳞石"];
+          let rows = (dataObj?.overall_consume || [])
+            .filter((v) => DEBUG_NAMES.includes(v.name))
+            .sort((a, b) => DEBUG_NAMES.indexOf(a.name) - DEBUG_NAMES.indexOf(b.name))
+            .map((v) => `${v.name}：需要${v.num} 缺少${v.lack_num} 已有${avail.get(v.id) ?? "-"}`);
+          await this.e.reply(
+            `【排查】${reqBody === computeBodies[0] && avatarItems.length ? "角色" : "武器"}计算\n` +
+              `has_user_info=${dataObj?.has_user_info} available_material=${dataObj?.available_material?.length ?? "无"}\n` +
+              (rows.join("\n") || "这批没有这 12 种材料"),
           );
         } catch (err) {
           logger.warn(`[米游背包][排查] 打印失败：${err.message}`);
