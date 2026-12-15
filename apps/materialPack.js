@@ -466,6 +466,24 @@ export class materialPack extends plugin {
 
         let dataObj = res?.data || res;
 
+        // 【临时排查】打印计算器原始返回，核对材料数量算法，确认后删除
+        try {
+          let avail = new Map(
+            (dataObj?.available_material || []).map((v) => [v.id, v.num]),
+          );
+          logger.mark(
+            `[米游背包][排查] 返回字段: ${Object.keys(dataObj || {}).join(",")} has_user_info=${dataObj?.has_user_info} available_material=${dataObj?.available_material?.length ?? "无"}`,
+          );
+          logger.mark(
+            `[米游背包][排查] 名称:需要/缺少/已有 ` +
+              (dataObj?.overall_consume || [])
+                .map((v) => `${v.name}:${v.num}/${v.lack_num}/${avail.get(v.id) ?? "-"}`)
+                .join(" "),
+          );
+        } catch (err) {
+          logger.warn(`[米游背包][排查] 打印失败：${err.message}`);
+        }
+
         this.weeklyBossMap = this.weeklyBossMap || new Map();
         this.weeklyBossIconMap = this.weeklyBossIconMap || new Map();
         if (dataObj?.overall_material_consume) {
