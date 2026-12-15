@@ -23,6 +23,81 @@ const MANUAL_DICT = {
 
 const WEEKLY_LIST = [];
 
+/**
+ * 合成链：读 miao-plugin 的材料数据，每条按星级从低到高（3 个低级合成 1 个高级）。
+ * 天赋书、角色突破宝石、武器突破材料、敌人掉落都在里面，miao 更新后新材料自动跟上
+ */
+let materialChains = null;
+function getMaterialChains() {
+  if (materialChains) return materialChains;
+  materialChains = [];
+  try {
+    let data = JSON.parse(
+      fs.readFileSync(
+        path.resolve("./plugins/miao-plugin/resources/meta-gs/material/data.json"),
+        "utf8",
+      ),
+    );
+    for (let v of Object.values(data)) {
+      let items = Object.values(v.items || {})
+        .sort((a, b) => a.star - b.star)
+        .map((i) => i.name);
+      if (items.length >= 2) materialChains.push(items);
+    }
+  } catch (e) {
+    logger.warn(`[米游背包] 读取材料合成链失败：${e.message}`);
+  }
+  return materialChains;
+}
+
+/**
+ * 由养成计算器返回反推真实持有量。
+ * 计算器规则（已用实际背包核对）：
+ * - 需要-缺少 = min(需要, 持有+合成所得)，所以够用时只能看出「需要量」
+ * - available_material = 持有-需要，只在有多余时出现
+ * - 每条合成链从低到高，多出的低级材料按 3 合 1 补到上一级
+ * 角色、武器两次计算的需要量不同，交替推算能补全彼此推不出的部分；
+ * 实在推不出的不返回，保留原来的「需要-缺少」
+ * @param {{need: Map<string,{num:number,lack:number}>, avail: Map<string,number>}[]} results
+ * @param {string[][]} chains
+ * @returns {Map<string, number>}
+ */
+function solveOwned(results, chains) {
+  let known = new Map();
+  for (let r of results)
+    for (let [name, n] of r.need)
+      if (r.avail.has(name)) known.set(name, n.num + r.avail.get(name));
+
+  let inChain = new Set(chains.flat());
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let r of results) {
+      for (let chain of chains) {
+        // 上一级合成后还多出多少；null 表示推不出
+        let surplus = 0;
+        for (let name of chain) {
+          let n = r.need.get(name) || { num: 0, lack: 0 };
+          let crafted = surplus === null ? null : Math.floor(surplus / 3);
+          if (!known.has(name) && n.lack > 0 && crafted !== null && n.num - n.lack - crafted >= 0) {
+            known.set(name, n.num - n.lack - crafted);
+            changed = true;
+          }
+          let eff = known.has(name) && crafted !== null ? known.get(name) + crafted : null;
+          surplus = n.lack > 0 ? 0 : eff === null ? null : Math.max(0, eff - n.num);
+        }
+      }
+    }
+  }
+
+  // 不在合成链里的（Boss 材料、周本等）：没有多余时缺少量就是准的
+  for (let r of results)
+    for (let [name, n] of r.need)
+      if (!inChain.has(name) && n.lack >= 0 && !(known.get(name) >= n.num - n.lack))
+        known.set(name, n.num - n.lack);
+  return known;
+}
+
 // 背包数据缓存：同一 UID 5 分钟内切换分类直接用缓存
 const PACK_CACHE_TTL = 5 * 60 * 1000;
 const packCache = new Map();
@@ -145,8 +220,7 @@ export class materialPack extends plugin {
     // 背包数据缓存 5 分钟：按钮切换分类时不重复请求米游社
     let cacheKey = `${this.e.isZzz ? "zzz" : this.e.isSr ? "sr" : "gs"}:${uid}`;
     let cached = packCache.get(cacheKey);
-    // 【临时排查】#全部材料背包 不走缓存，确保每次都打印计算器返回，确认后删除
-    if (!cached || cached.expire <= Date.now() || isAll) {
+    if (!cached || cached.expire <= Date.now()) {
       let pack = await this.fetchPack(uid, ck);
       if (!pack) return false;
       for (let [k, v] of packCache) if (v.expire <= Date.now()) packCache.delete(k);
@@ -458,6 +532,9 @@ export class materialPack extends plugin {
     if (weaponItems.length > 0)
       computeBodies.push({ items: weaponItems, uid: String(uid), region });
 
+    // 大地图接口给的是真实数量，计算器反推的结果不覆盖它们
+    let mapNames = new Set(mergedData.keys());
+    let computeResults = [];
     for (let reqBody of computeBodies) {
       try {
         let res = await MysInfo.get(silentE, "compute", {
@@ -467,34 +544,19 @@ export class materialPack extends plugin {
 
         let dataObj = res?.data || res;
 
-        // 【临时排查】打印计算器原始返回，核对材料数量算法，确认后删除
-        try {
-          let avail = new Map(
-            (dataObj?.available_material || []).map((v) => [v.id, v.num]),
-          );
-          logger.mark(
-            `[米游背包][排查] 返回字段: ${Object.keys(dataObj || {}).join(",")} has_user_info=${dataObj?.has_user_info} available_material=${dataObj?.available_material?.length ?? "无"}`,
-          );
-          logger.mark(
-            `[米游背包][排查] 名称:需要/缺少/已有 ` +
-              (dataObj?.overall_consume || [])
-                .map((v) => `${v.name}:${v.num}/${v.lack_num}/${avail.get(v.id) ?? "-"}`)
-                .join(" "),
-          );
-          // 截图里有游戏内数量的 4 个系列，直接发到聊天里方便核对
-          const DEBUG_NAMES = ["嵌合种", "并生嵌合胞", "源生嵌合体", "毁损机轴", "加固机轴", "精制机轴",
-            "啮合齿轮", "机关正齿轮", "奇械机芯齿轮", "幻造萤屑", "幻造裂晶", "幻造晶鳞石"];
-          let rows = (dataObj?.overall_consume || [])
-            .filter((v) => DEBUG_NAMES.includes(v.name))
-            .sort((a, b) => DEBUG_NAMES.indexOf(a.name) - DEBUG_NAMES.indexOf(b.name))
-            .map((v) => `${v.name}：需要${v.num} 缺少${v.lack_num} 已有${avail.get(v.id) ?? "-"}`);
-          await this.e.reply(
-            `【排查】${reqBody === computeBodies[0] && avatarItems.length ? "角色" : "武器"}计算\n` +
-              `has_user_info=${dataObj?.has_user_info} available_material=${dataObj?.available_material?.length ?? "无"}\n` +
-              (rows.join("\n") || "这批没有这 12 种材料"),
-          );
-        } catch (err) {
-          logger.warn(`[米游背包][排查] 打印失败：${err.message}`);
+        // 记下每次计算的「需要/缺少」和背包多出的部分，循环结束后统一反推真实持有量
+        if (dataObj?.has_user_info && Array.isArray(dataObj?.overall_consume)) {
+          computeResults.push({
+            need: new Map(
+              dataObj.overall_consume.map((v) => [
+                v.name,
+                { num: Number(v.num) || 0, lack: Number(v.lack_num) || 0 },
+              ]),
+            ),
+            avail: new Map(
+              (dataObj.available_material || []).map((v) => [v.name, Number(v.num) || 0]),
+            ),
+          });
         }
 
         this.weeklyBossMap = this.weeklyBossMap || new Map();
@@ -572,6 +634,12 @@ export class materialPack extends plugin {
       } catch (e) {
         console.error(`处理计算器数据时出错:`, e);
       }
+    }
+
+    // 「需要-缺少」在材料够用或被合成时不是真实数量，用背包多出部分和 3 合 1 规则反推
+    for (let [name, num] of solveOwned(computeResults, getMaterialChains())) {
+      let item = mergedData.get(name);
+      if (item && !mapNames.has(name) && num >= 0) item.num = num;
     }
 
     let ret = { length: 0 };
